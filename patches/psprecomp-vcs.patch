@@ -1,0 +1,908 @@
+diff --git a/include/psprecomp/guest_memory.hpp b/include/psprecomp/guest_memory.hpp
+index 62b6aca..0738106 100644
+--- a/include/psprecomp/guest_memory.hpp
++++ b/include/psprecomp/guest_memory.hpp
+@@ -20,6 +20,43 @@ namespace psprecomp {
+ #define PSPRECOMP_MEMORY_FAST_PATH inline __attribute__((always_inline))
+ #endif
+ 
++// Byte storage for one guest region. Either owns its bytes or views memory
++// that another component (the PPSSPP GPU bridge) allocated and shares.
++class GuestBytes {
++public:
++    void own(std::size_t size) {
++        storage_.assign(size, 0u);
++        data_ = storage_.data();
++        size_ = size;
++    }
++    void attach(std::uint8_t *data, std::size_t size) noexcept {
++        storage_.clear();
++        storage_.shrink_to_fit();
++        data_ = data;
++        size_ = size;
++    }
++    [[nodiscard]] std::uint8_t *data() noexcept { return data_; }
++    [[nodiscard]] const std::uint8_t *data() const noexcept { return data_; }
++    [[nodiscard]] std::size_t size() const noexcept { return size_; }
++    std::uint8_t &operator[](std::size_t index) noexcept { return data_[index]; }
++    const std::uint8_t &operator[](std::size_t index) const noexcept { return data_[index]; }
++    [[nodiscard]] std::uint8_t *begin() noexcept { return data_; }
++    [[nodiscard]] std::uint8_t *end() noexcept { return data_ + size_; }
++    [[nodiscard]] const std::uint8_t *begin() const noexcept { return data_; }
++    [[nodiscard]] const std::uint8_t *end() const noexcept { return data_ + size_; }
++
++private:
++    std::vector<std::uint8_t> storage_;
++    std::uint8_t *data_{};
++    std::size_t size_{};
++};
++
++// Optional provider for externally owned RAM/VRAM. Set before the Runtime (and
++// its GuestMemory) is constructed. Returns false to fall back to owned storage.
++using GuestStorageProvider = bool (*)(std::uint32_t ram_size, std::uint8_t **ram,
++                                      std::uint8_t **vram);
++void set_guest_storage_provider(GuestStorageProvider provider) noexcept;
++
+ class GuestMemory {
+ public:
+     static constexpr std::uint32_t kVramPhysicalBase = 0x04000000u;
+@@ -242,8 +279,8 @@ public:
+     void zero(std::uint32_t address, std::size_t length);
+ 
+     [[nodiscard]] std::string read_c_string(std::uint32_t address, std::size_t max_length = 256u) const;
+-    [[nodiscard]] const std::vector<std::uint8_t> &bytes() const noexcept;
+-    [[nodiscard]] const std::vector<std::uint8_t> &vram_bytes() const noexcept;
++    [[nodiscard]] const GuestBytes &bytes() const noexcept;
++    [[nodiscard]] const GuestBytes &vram_bytes() const noexcept;
+ 
+ private:
+     enum class Region { Vram, Ram };
+@@ -255,8 +292,8 @@ private:
+     [[nodiscard]] ResolvedAddress resolve(std::uint32_t address, std::size_t length) const;
+     [[nodiscard]] bool is_vram_window(std::uint32_t canonical_address) const noexcept;
+     [[nodiscard]] std::size_t vram_offset(std::uint32_t canonical_address) const noexcept;
+-    [[nodiscard]] const std::vector<std::uint8_t> &region_bytes(Region region) const noexcept;
+-    [[nodiscard]] std::vector<std::uint8_t> &region_bytes(Region region) noexcept;
++    [[nodiscard]] const GuestBytes &region_bytes(Region region) const noexcept;
++    [[nodiscard]] GuestBytes &region_bytes(Region region) noexcept;
+ 
+     // Canonicalize and rebase in one step.  An address below kPhysicalBase --
+     // EDRAM included -- wraps to a value far above any RAM size, so a single
+@@ -301,8 +338,8 @@ private:
+     void aot_store16_slow(std::uint32_t address, std::uint16_t value);
+     void aot_store32_slow(std::uint32_t address, std::uint32_t value);
+ 
+-    std::vector<std::uint8_t> vram_;
+-    std::vector<std::uint8_t> bytes_;
++    GuestBytes vram_;
++    GuestBytes bytes_;
+     // Cached view of bytes_ for the inline fast paths.  Neither region is ever
+     // resized after construction, so these stay valid for the object's life.
+     //
+diff --git a/include/psprecomp/runtime_hooks.hpp b/include/psprecomp/runtime_hooks.hpp
+new file mode 100644
+index 0000000..fe00c16
+--- /dev/null
++++ b/include/psprecomp/runtime_hooks.hpp
+@@ -0,0 +1,29 @@
++#pragma once
++// Hooks for embedding the runtime under an emulator's system layer (e.g.
++// PPSSPP's Core, see ppgpu/pphle.cpp). Kept out of runtime.hpp so adding them
++// does not touch every generated unit.
++
++#include "psprecomp/runtime.hpp"
++
++#include <cstdint>
++#include <string_view>
++
++namespace psprecomp {
++
++// Guest PCs with no recompiled code (an emulator kernel's small stubs, e.g.
++// PPSSPP's thread/callback return syscalls and idle loop).  The hook returns
++// true after it handled the PC and moved ctx.pc on; false stops the runtime
++// as before.
++using RuntimeUnknownPcHook = bool (*)(Runtime &, AllegrexContext &);
++void set_runtime_unknown_pc_hook(RuntimeUnknownPcHook hook) noexcept;
++
++// An import with no registered HLE function.  The hook may register one
++// (Runtime::register_hle) and return true to have the call retried.
++using RuntimeMissingImportHook = bool (*)(Runtime &, std::string_view library, std::uint32_t nid);
++void set_runtime_missing_import_hook(RuntimeMissingImportHook hook) noexcept;
++
++// Marks the PSP execution context as replaced (an interrupt or kernel switch
++// done outside set_runtime_thread_identity), so nested native frames unwind.
++void runtime_invalidate_execution_context() noexcept;
++
++}  // namespace psprecomp
+diff --git a/profiles/vcs/CMakeLists.txt b/profiles/vcs/CMakeLists.txt
+index 4800b7d..324b14a 100644
+--- a/profiles/vcs/CMakeLists.txt
++++ b/profiles/vcs/CMakeLists.txt
+@@ -116,6 +116,51 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+     set_source_files_properties("${VCS_PROFILE_DIR}/host/vcs_profile.cpp" PROPERTIES COMPILE_OPTIONS "-O2")
+ endif()
+ 
++# VCS_PPSSPP_HLE: build VCSNativeHLE only -- the generated code as the CPU on
++# top of PPSSPP's Core (recomp-ppsspp-bridge, pphle). VCS_PPGPU_DIR is the
++# bridge's ppgpu/ directory, PPSSPP_BUILD a PPSSPP build tree with Core built.
++option(VCS_PPSSPP_HLE "Build VCSNativeHLE (PPSSPP Core as the system layer) instead of VCSNative" OFF)
++set(VCS_PPGPU_DIR "" CACHE PATH "recomp-ppsspp-bridge ppgpu/ directory")
++set(VCS_PREBUILT_GENERATED "" CACHE FILEPATH "Prebuilt libvcs_generated.a to link instead of compiling generated/")
++if(VCS_PPSSPP_HLE)
++    if(NOT VCS_PPGPU_DIR)
++        message(FATAL_ERROR "VCS_PPSSPP_HLE needs VCS_PPGPU_DIR")
++    endif()
++    find_package(PkgConfig REQUIRED)
++    pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
++    find_package(Threads REQUIRED)
++    set(PPGPU_SMOKE OFF CACHE BOOL "" FORCE)
++    set(PPGPU_HLE ON CACHE BOOL "" FORCE)
++    add_subdirectory(${VCS_PPGPU_DIR} ${CMAKE_BINARY_DIR}/ppgpu)
++
++    if(VCS_PREBUILT_GENERATED)
++        add_library(vcs_generated STATIC IMPORTED)
++        set_target_properties(vcs_generated PROPERTIES IMPORTED_LOCATION ${VCS_PREBUILT_GENERATED})
++        target_link_libraries(vcs_generated INTERFACE psprecomp_core)
++    else()
++        add_library(vcs_generated STATIC ${VCS_GENERATED})
++        target_include_directories(vcs_generated PRIVATE "${VCS_PROFILE_DIR}/host" "${VCS_PROFILE_DIR}/generated")
++        target_link_libraries(vcs_generated PUBLIC psprecomp_core)
++    endif()
++
++    add_executable(VCSNativeHLE
++        host/main_pphle.cpp
++        host/vcs_sdl_input.cpp
++        host/vcs_config.cpp
++        host/vcs_camera_input.cpp
++        host/vcs_vehicle_input.cpp
++        host/vcs_native_fast_paths.cpp)
++    target_include_directories(VCSNativeHLE PRIVATE "${VCS_PROFILE_DIR}/host" "${VCS_PROFILE_DIR}/generated"
++        ${VCS_PPGPU_DIR})
++    target_link_libraries(VCSNativeHLE PRIVATE vcs_generated psprecomp_core PkgConfig::SDL2 ${PPHLE_LINK_LIBS})
++    target_link_options(VCSNativeHLE PRIVATE LINKER:--export-dynamic)
++    set_target_properties(VCSNativeHLE PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
++    add_custom_command(TARGET VCSNativeHLE POST_BUILD
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different
++            "${VCS_PROFILE_DIR}/config/VCSNativeHLE.ini" "$<TARGET_FILE_DIR:VCSNativeHLE>/VCSNative.ini")
++    return()
++endif()
++
+ set(VCS_GPU_BACKEND_SOURCE host/ge_gpu_backend_dx12.cpp)
+ set(VCS_HDR_POST_SOURCE host/vcs_hdr_post_dx12_stub.cpp)
+ set(VCS_HOST_SOURCES
+diff --git a/profiles/vcs/config/VCSNativeHLE.ini b/profiles/vcs/config/VCSNativeHLE.ini
+new file mode 100644
+index 0000000..29460e9
+--- /dev/null
++++ b/profiles/vcs/config/VCSNativeHLE.ini
+@@ -0,0 +1,91 @@
++; VCSNativeHLE (PPSSPP Core + GPU). Only [Display] Fullscreen, [Widescreen], [Controls]
++; and [DrawDistance] matter here; rendering, timing and audio are PPSSPP's.
++; VCSNative default DirectX 12 performance configuration.
++; Uses asynchronous GE execution, the cross-unit AOT hot-register cache, native
++; indexed/strip submission, packed 0x0115 GPU decode, hardware culling and batch
++; merging. Visual/input/audio follow-ups remain tracked separately under the local
++; progress directory.
++[Display]
++Enabled=true
++; Output resolution mode: PSP | Desktop | Custom
++;   PSP     = 480x272 logical output
++;   Desktop = current Windows desktop/monitor resolution
++;   Custom  = uses Width and Height below
++ResolutionMode=Desktop
++; Used by ResolutionMode=Custom. Valid ranges: Width 320-16384, Height 180-16384.
++Width=1920
++Height=1080
++; Fullscreen=true uses a borderless desktop-sized window. In that mode Width/Height
++; still define the Custom logical output size, but the window itself fills the desktop.
++Fullscreen=false
++AspectRatio=Stretch
++UpscaleFilter=Bilinear
++IntegerScale=false
++ShowFPS=false
++
++[Rendering]
++Backend=DirectX12
++HardwareTransform=true
++DX12GEColor=true
++TextureCacheEntries=8192
++TextureCacheMB=512
++; Internal render resolution mode: PSP | Scale | Desktop | Custom
++;   PSP     = native 480x272 rendering
++;   Scale   = 480x272 multiplied by InternalScale (1-8)
++;   Desktop = current Windows desktop/monitor resolution
++;   Custom  = uses InternalWidth and InternalHeight below
++InternalResolutionMode=Desktop
++; Used only by InternalResolutionMode=Scale.
++InternalScale=2
++; Used only by InternalResolutionMode=Custom.
++; Valid ranges: InternalWidth 480-16384, InternalHeight 272-16384.
++InternalWidth=1920
++InternalHeight=1080
++MSAA=1
++SMAA=false
++AnisotropicFiltering=1
++DepthPrecision=24
++ExperimentalGpuColorPreview=false
++GeometryDebugColors=false
++DumpGpuFrameVblank=0
++
++[Timing]
++FrameRate=120
++RealtimeSpeedDiagnostics=false
++RealtimeSpeedIntervalVblanks=240
++
++[Audio]
++Enabled=true
++Volume=100
++Diagnostics=false
++PrebufferBlocks=8
++RecoveryPrebufferBlocks=14
++
++[Widescreen]
++Enabled=true
++AspectRatio=auto
++
++[Project2DFX]
++Enabled=false
++PerformanceLog=false
++
++[SimulateHDR]
++Enabled=false
++
++[DrawDistance]
++Enabled=false
++World=1.00
++Vehicles=1.00
++NPCs=1.00
++
++[Controls]
++CameraStick=true
++MouseSensitivity=12
++InvertCameraY=false
++PedCameraUpLimitDegrees=10
++ModernControlScheme=false
++
++[Diagnostics]
++LogToFile=true
++LogFile=VCSNative.log
++FlushEveryLine=false
+diff --git a/profiles/vcs/host/main_pphle.cpp b/profiles/vcs/host/main_pphle.cpp
+new file mode 100644
+index 0000000..5f6eaba
+--- /dev/null
++++ b/profiles/vcs/host/main_pphle.cpp
+@@ -0,0 +1,166 @@
++// VCSNativeHLE: GTA Vice City Stories with PPSSPP as the system layer
++// (recomp-ppsspp-bridge, pphle). PPSSPP boots the disc and provides the
++// loader, kernel, every HLE module, timing, audio, video and the GPU; the
++// recompiled game code is the CPU. The profile's own HLE (vcs_profile.cpp),
++// DX12 renderer, audio and media decoder are not used.
++//
++// Kept from the profile: the generated corpus, the native fast paths
++// (collision, VFPU), configuration, and the camera / vehicle input hooks the
++// generated code calls (right stick / mouse camera, trigger throttle).
++
++#include "psprecomp/common.hpp"
++#include "psprecomp/runtime.hpp"
++#include "pphle.h"
++#include "vcs_config.hpp"
++#include "vcs_native_fast_paths.hpp"
++#include "vcs_sdl_input.hpp"
++
++#include <SDL.h>
++
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <iostream>
++#include <limits>
++#include <string>
++
++namespace psprecomp {
++void register_generated_functions(Runtime &runtime);
++}
++
++namespace {
++psprecomp::Runtime *g_runtime = nullptr;
++double g_max_seconds = 0.0;
++const auto g_started = std::chrono::steady_clock::now();
++
++bool vcs_input(std::uint32_t *buttons, std::uint8_t *stick_x, std::uint8_t *stick_y) {
++    vcs::SdlPadState state;
++    const bool keep = vcs::sdl_input_poll(state);
++    *buttons = state.buttons;
++    *stick_x = state.analog_x;
++    *stick_y = state.analog_y;
++    return keep;
++}
++
++// LCS's rule: a list in RAM, or a VRAM list at the same address as the
++// previous one, runs synchronously (the game may rewrite it right after
++// enqueueing); alternating VRAM lists (double-buffered) run on the GE thread.
++bool vcs_ge_list_sync(std::uint32_t list_start) {
++    static std::uint32_t last_vram_list = 0;
++    if ((list_start & 0x0F000000u) != 0x04000000u) return true;
++    const bool repeat = list_start == last_vram_list;
++    last_vram_list = list_start;
++    return repeat;
++}
++
++void vcs_frame(std::uint32_t, std::uint32_t, std::uint32_t) {
++    if (g_runtime == nullptr || g_max_seconds <= 0.0 || g_runtime->stopped()) return;
++    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - g_started).count() >= g_max_seconds)
++        g_runtime->stop("Wall-clock limit reached");
++}
++}  // namespace
++
++int main(int argc, char **argv) {
++    pphle::Options options;
++    options.game = "game";          // the disc: an .iso/.cso/.chd, or an extracted folder
++    options.memstick = "memstick";
++    options.assets = "assets";
++    // Same settings as LCSNativeHLE (lcs-recomp main_pphle.cpp):
++    // GE on its own thread; vcs_ge_list_sync keeps rewritten lists safe.
++    options.ge_async = true;
++    // Movies through PPSSPP's own sceMpeg: the disc's MPEG.PRX would run in the
++    // interpreter (~140M instructions during the intro).
++    options.native_video = true;
++    // Keep compiled shaders/pipelines between runs (<memstick>/PSP/SYSTEM/CACHE).
++    options.shader_cache = true;
++    // Rehash a texture's bytes at most every 10 frames (PPHLE_TEX_REHASH overrides).
++    options.tex_rehash_frames = 10;
++    pphle::set_ge_list_policy(&vcs_ge_list_sync);
++    std::uint64_t max_dispatches = std::numeric_limits<std::uint64_t>::max();
++    bool fast_paths = true;
++    for (int i = 1; i < argc; ++i) {
++        const std::string_view arg = argv[i];
++        if (arg == "--game" && i + 1 < argc) options.game = argv[++i];
++        else if (arg == "--memstick" && i + 1 < argc) options.memstick = argv[++i];
++        else if (arg == "--assets" && i + 1 < argc) options.assets = argv[++i];
++        else if (arg == "--vulkan") options.vulkan = true;
++        else if (arg == "--res" && i + 1 < argc) options.render_scale = std::atoi(argv[++i]);
++        else if (arg == "--cycles-per-dispatch" && i + 1 < argc) options.cycles_per_dispatch = std::atoi(argv[++i]);
++        else if (arg == "--max-dispatches" && i + 1 < argc) max_dispatches = std::strtoull(argv[++i], nullptr, 0);
++        else if (arg == "--max-seconds" && i + 1 < argc) g_max_seconds = std::atof(argv[++i]);
++        else if (arg == "--ge-async") options.ge_async = true;
++        else if (arg == "--native-video") options.native_video = true;
++        else if (arg == "--no-fast-paths") fast_paths = false;
++        else std::cerr << "Ignoring unrecognised argument \"" << arg << "\"\n";
++    }
++    try {
++        std::error_code ec;
++        const std::filesystem::path exe_dir =
++            argc > 0 ? std::filesystem::absolute(argv[0], ec).parent_path() : std::filesystem::current_path();
++        vcs::initialize_vcs_configuration(exe_dir);
++        std::filesystem::create_directories(options.memstick, ec);
++
++        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
++            std::cerr << "SDL_Init: " << SDL_GetError() << "\n";
++            return 1;
++        }
++        const std::uint32_t flags = pphle::prepare_window(options);
++        const vcs::VcsConfiguration &config = vcs::vcs_configuration();
++        // [Display] ResolutionMode=Desktop resolves to the real desktop, as on Windows;
++        // [Widescreen] (ThirteenAG's fix in the generated code) widens the projection
++        // and HUD to that surface's aspect.
++        SDL_DisplayMode mode{};
++        const bool have_desktop = SDL_GetDesktopDisplayMode(0, &mode) == 0;
++        if (have_desktop) vcs::set_desktop_surface_dimensions(std::uint32_t(mode.w), std::uint32_t(mode.h));
++        const vcs::DisplaySurfaceDimensions surface = vcs::resolve_display_surface_dimensions(config.display);
++        const float stretch = vcs::widescreen_stretch_factor(config, surface.width, surface.height);
++        const float aspect = stretch != 1.0f ? vcs::kGameNativeAspectRatio * stretch : 480.0f / 272.0f;
++        int height = 544, width = int(height * aspect + 0.5f);
++        std::uint32_t window_flags = flags | SDL_WINDOW_RESIZABLE;
++        if (config.display.fullscreen && have_desktop) {
++            width = mode.w;
++            height = mode.h;
++            window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
++        }
++        SDL_Window *window = SDL_CreateWindow("GTA VCS (recomp + PPSSPP)", SDL_WINDOWPOS_CENTERED,
++                                              SDL_WINDOWPOS_CENTERED, width, height, window_flags);
++        if (window == nullptr) {
++            std::cerr << "SDL_CreateWindow: " << SDL_GetError() << "\n";
++            return 1;
++        }
++        std::string error;
++        if (!pphle::boot(options, window, &error)) {
++            std::cerr << "PPSSPP boot failed: " << error << "\n";
++            return 1;
++        }
++        pphle::set_display_aspect(stretch != 1.0f ? aspect : 0.0f);
++        std::cout << "[vcs] surface " << surface.width << "x" << surface.height << ", widescreen stretch " << stretch
++                  << "\n";
++        vcs::sdl_input_init(window);
++        pphle::set_input_provider(&vcs_input);
++        pphle::set_frame_callback(&vcs_frame);
++
++        psprecomp::set_guest_storage_provider(pphle::storage_provider);
++        psprecomp::Runtime runtime(pphle::ram_size());
++        runtime.set_game_root(options.game);
++        psprecomp::register_generated_functions(runtime);
++        if (fast_paths) vcs::install_native_fast_paths(runtime);
++        g_runtime = &runtime;
++        std::cout << "Registered " << runtime.function_count() << " generated functions\n" << std::flush;
++
++        const std::uint32_t pc = pphle::attach(runtime);
++        std::cout << "Running from " << psprecomp::hex32(pc) << "\n" << std::flush;
++        runtime.run(pc, max_dispatches);
++        if (runtime.stopped()) std::cout << "Runtime stopped: " << runtime.stop_reason() << "\n";
++        if (std::getenv("PSPRECOMP_HLE_HISTOGRAM") != nullptr) runtime.report_hle_histogram(40u);
++        pphle::shutdown();
++        SDL_DestroyWindow(window);
++        SDL_Quit();
++    } catch (const std::exception &ex) {
++        std::cerr << "VCSNativeHLE error: " << ex.what() << "\n";
++        return 1;
++    }
++    return 0;
++}
+diff --git a/profiles/vcs/host/vcs_config.cpp b/profiles/vcs/host/vcs_config.cpp
+index 50c9ad5..d85f38a 100644
+--- a/profiles/vcs/host/vcs_config.cpp
++++ b/profiles/vcs/host/vcs_config.cpp
+@@ -569,6 +569,11 @@ void set_environment_value(const char *name, const std::string &value) {
+ 
+ } // namespace
+ 
++namespace {
++// Non-Windows hosts: the desktop size for ResolutionMode=Desktop, set by the host (SDL).
++std::uint32_t g_desktop_width = 0u, g_desktop_height = 0u;
++}
++
+ DisplaySurfaceDimensions resolve_display_surface_dimensions(
+     const DisplayConfiguration &configuration) noexcept {
+     switch (configuration.resolution_mode) {
+@@ -582,6 +587,7 @@ DisplaySurfaceDimensions resolve_display_surface_dimensions(
+         return {static_cast<std::uint32_t>(std::max(320, GetSystemMetrics(SM_CXSCREEN))),
+                 static_cast<std::uint32_t>(std::max(180, GetSystemMetrics(SM_CYSCREEN)))};
+ #else
++        if (g_desktop_width != 0u && g_desktop_height != 0u) return {g_desktop_width, g_desktop_height};
+         return {std::clamp(configuration.custom_width, 320u, 16384u),
+                 std::clamp(configuration.custom_height, 180u, 16384u)};
+ #endif
+@@ -589,6 +595,11 @@ DisplaySurfaceDimensions resolve_display_surface_dimensions(
+     return {480u, 272u};
+ }
+ 
++void set_desktop_surface_dimensions(std::uint32_t width, std::uint32_t height) noexcept {
++    g_desktop_width = width;
++    g_desktop_height = height;
++}
++
+ PresentationRectangle calculate_presentation_rectangle(
+     std::uint32_t client_width, std::uint32_t client_height,
+     std::uint32_t source_width, std::uint32_t source_height,
+diff --git a/profiles/vcs/host/vcs_config.hpp b/profiles/vcs/host/vcs_config.hpp
+index 9a54347..2fe99d4 100644
+--- a/profiles/vcs/host/vcs_config.hpp
++++ b/profiles/vcs/host/vcs_config.hpp
+@@ -67,6 +67,9 @@ struct DisplaySurfaceDimensions {
+ [[nodiscard]] DisplaySurfaceDimensions resolve_display_surface_dimensions(
+     const DisplayConfiguration &configuration) noexcept;
+ 
++// Non-Windows hosts: the desktop size ResolutionMode=Desktop resolves to
++// (Windows asks the system directly). 0x0 = use Width/Height.
++void set_desktop_surface_dimensions(std::uint32_t width, std::uint32_t height) noexcept;
+ [[nodiscard]] PresentationRectangle calculate_presentation_rectangle(
+     std::uint32_t client_width, std::uint32_t client_height,
+     std::uint32_t source_width, std::uint32_t source_height,
+diff --git a/profiles/vcs/host/vcs_sdl_input.cpp b/profiles/vcs/host/vcs_sdl_input.cpp
+new file mode 100644
+index 0000000..434781d
+--- /dev/null
++++ b/profiles/vcs/host/vcs_sdl_input.cpp
+@@ -0,0 +1,219 @@
++#include "vcs_sdl_input.hpp"
++
++#include "vcs_camera_input.hpp"
++#include "vcs_config.hpp"
++#include "vcs_vehicle_input.hpp"
++
++#include <SDL.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++
++namespace vcs {
++namespace {
++
++constexpr std::uint32_t kPspSelect = 0x0001u;
++constexpr std::uint32_t kPspStart = 0x0008u;
++constexpr std::uint32_t kPspUp = 0x0010u;
++constexpr std::uint32_t kPspRight = 0x0020u;
++constexpr std::uint32_t kPspDown = 0x0040u;
++constexpr std::uint32_t kPspLeft = 0x0080u;
++constexpr std::uint32_t kPspLTrigger = 0x0100u;
++constexpr std::uint32_t kPspRTrigger = 0x0200u;
++constexpr std::uint32_t kPspTriangle = 0x1000u;
++constexpr std::uint32_t kPspCircle = 0x2000u;
++constexpr std::uint32_t kPspCross = 0x4000u;
++constexpr std::uint32_t kPspSquare = 0x8000u;
++
++struct KeyBinding {
++    SDL_Scancode key;
++    std::uint32_t button;
++};
++
++// Same table as display_window.cpp (see the comments there).
++constexpr KeyBinding kKeyBindings[] = {
++    {SDL_SCANCODE_SPACE, kPspCross},     {SDL_SCANCODE_LSHIFT, kPspSquare}, {SDL_SCANCODE_RSHIFT, kPspSquare},
++    {SDL_SCANCODE_F, kPspTriangle},      {SDL_SCANCODE_RETURN, kPspTriangle},
++    {SDL_SCANCODE_Q, kPspLeft},          {SDL_SCANCODE_E, kPspRight},       {SDL_SCANCODE_H, kPspLTrigger},
++    {SDL_SCANCODE_UP, kPspUp},           {SDL_SCANCODE_DOWN, kPspDown},
++    {SDL_SCANCODE_LEFT, kPspLeft},       {SDL_SCANCODE_RIGHT, kPspRight},
++    {SDL_SCANCODE_ESCAPE, kPspStart},    {SDL_SCANCODE_TAB, kPspSelect},
++};
++
++SDL_Window *g_window = nullptr;
++SDL_GameController *g_pad = nullptr;
++int g_mouse_dx = 0, g_mouse_dy = 0, g_wheel = 0;
++bool g_captured = false;
++
++void set_capture(bool capture) {
++    if (capture == g_captured) return;
++    g_captured = capture;
++    SDL_SetRelativeMouseMode(capture ? SDL_TRUE : SDL_FALSE);
++}
++
++void open_first_pad() {
++    for (int i = 0; i < SDL_NumJoysticks() && g_pad == nullptr; ++i)
++        if (SDL_IsGameController(i)) g_pad = SDL_GameControllerOpen(i);
++}
++
++// -32768..32767 -> 0..255 with a dead zone, as stick_to_psp in display_window.cpp.
++std::uint8_t stick_to_psp(int value, bool invert) {
++    constexpr int kDeadZone = 7849;
++    int magnitude = std::min(std::abs(value), 32767);
++    if (magnitude <= kDeadZone) return 128u;
++    magnitude = (magnitude - kDeadZone) * 32767 / (32767 - kDeadZone);
++    int signed_value = value < 0 ? -magnitude : magnitude;
++    if (invert) signed_value = -signed_value;
++    return static_cast<std::uint8_t>(std::clamp(128 + signed_value * 127 / 32767, 0, 255));
++}
++
++} // namespace
++
++void sdl_input_init(SDL_Window *window) {
++    g_window = window;
++    open_first_pad();
++}
++
++bool sdl_input_poll(SdlPadState &out) {
++    bool keep = true;
++    SDL_Event event;
++    while (SDL_PollEvent(&event)) {
++        switch (event.type) {
++        case SDL_QUIT: keep = false; break;
++        case SDL_MOUSEMOTION:
++            if (g_captured) { g_mouse_dx += event.motion.xrel; g_mouse_dy += event.motion.yrel; }
++            break;
++        case SDL_MOUSEWHEEL: g_wheel += event.wheel.y; break;
++        case SDL_MOUSEBUTTONDOWN:
++            // The first click into the window captures the mouse (and is not a shot).
++            if (!g_captured && event.button.button == SDL_BUTTON_LEFT) { set_capture(true); g_mouse_dx = g_mouse_dy = 0; }
++            break;
++        case SDL_KEYDOWN:
++            // F1 releases the mouse; Alt+Enter / F11 toggles fullscreen.
++            if (event.key.keysym.scancode == SDL_SCANCODE_F1) set_capture(false);
++            if (event.key.keysym.scancode == SDL_SCANCODE_F11 ||
++                (event.key.keysym.scancode == SDL_SCANCODE_RETURN && (event.key.keysym.mod & KMOD_ALT))) {
++                const bool fs = (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
++                SDL_SetWindowFullscreen(g_window, fs ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
++            }
++            break;
++        case SDL_WINDOWEVENT:
++            if (event.window.event == SDL_WINDOWEVENT_FOCUS_LOST) set_capture(false);
++            break;
++        case SDL_CONTROLLERDEVICEADDED:
++            if (g_pad == nullptr) g_pad = SDL_GameControllerOpen(event.cdevice.which);
++            break;
++        case SDL_CONTROLLERDEVICEREMOVED:
++            if (g_pad != nullptr &&
++                SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pad)) == event.cdevice.which) {
++                SDL_GameControllerClose(g_pad);
++                g_pad = nullptr;
++                open_first_pad();
++            }
++            break;
++        default: break;
++        }
++    }
++
++    std::uint32_t buttons = 0;
++    const bool focused = (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS) != 0;
++    const Uint8 *keys = SDL_GetKeyboardState(nullptr);
++    const bool driving = vcs_player_in_vehicle();
++    int move_x = 0, move_y = 0;
++    bool accelerate = false, brake = false;
++    int camera_x = 0, camera_y = 0;
++    const ControlsConfiguration &controls = vcs_configuration().controls;
++
++    if (focused) {
++        for (const KeyBinding &b : kKeyBindings)
++            if (keys[b.key]) buttons |= b.button;
++        if (g_captured) {
++            const Uint32 mouse = SDL_GetMouseState(nullptr, nullptr);
++            if (mouse & SDL_BUTTON(SDL_BUTTON_LEFT)) buttons |= kPspCircle;
++            if (mouse & SDL_BUTTON(SDL_BUTTON_RIGHT)) buttons |= kPspRTrigger;
++            if (mouse & SDL_BUTTON(SDL_BUTTON_MIDDLE)) buttons |= kPspLTrigger;
++        }
++        if (keys[SDL_SCANCODE_A]) move_x -= 1;
++        if (keys[SDL_SCANCODE_D]) move_x += 1;
++        if (!driving) {
++            if (keys[SDL_SCANCODE_W]) move_y -= 1;
++            if (keys[SDL_SCANCODE_S]) move_y += 1;
++        } else {
++            if (keys[SDL_SCANCODE_UP]) move_y -= 1;
++            if (keys[SDL_SCANCODE_DOWN]) move_y += 1;
++        }
++        accelerate = keys[SDL_SCANCODE_W] != 0;
++        brake = keys[SDL_SCANCODE_S] != 0;
++    }
++    const int reach = focused && keys[SDL_SCANCODE_LALT] ? 60 : 127;
++    std::uint8_t analog_x = static_cast<std::uint8_t>(std::clamp(128 + move_x * reach, 0, 255));
++    std::uint8_t analog_y = static_cast<std::uint8_t>(std::clamp(128 + move_y * reach, 0, 255));
++
++    // Mouse wheel = D-pad left/right (weapon / radio), held a few polls.
++    static int wheel_hold = 0;
++    static std::uint32_t wheel_button = 0;
++    if (g_wheel != 0) {
++        wheel_button = g_wheel > 0 ? kPspLeft : kPspRight;
++        wheel_hold = 4;
++        g_wheel = 0;
++    }
++    if (wheel_hold > 0) { --wheel_hold; buttons |= wheel_button; }
++
++    const int sensitivity = static_cast<int>(controls.mouse_sensitivity);
++    const auto camera_response = [sensitivity](int delta) {
++        const double scaled = std::abs(delta) * (sensitivity / 12.0);
++        const double magnitude = 127.0 * scaled / (scaled + 12.0);
++        return static_cast<int>(std::lround(delta < 0 ? -magnitude : magnitude));
++    };
++    camera_x = camera_response(g_mouse_dx);
++    camera_y = camera_response(-g_mouse_dy);
++    if (controls.invert_camera_y) camera_y = -camera_y;
++    g_mouse_dx = g_mouse_dy = 0;
++
++    if (g_pad != nullptr) {
++        const auto held = [](SDL_GameControllerButton b) { return SDL_GameControllerGetButton(g_pad, b) != 0; };
++        const auto axis = [](SDL_GameControllerAxis a) { return static_cast<int>(SDL_GameControllerGetAxis(g_pad, a)); };
++        if (held(SDL_CONTROLLER_BUTTON_A)) buttons |= kPspCross;
++        if (held(SDL_CONTROLLER_BUTTON_X)) buttons |= kPspSquare;
++        if (held(SDL_CONTROLLER_BUTTON_Y)) buttons |= kPspTriangle;
++        if (held(SDL_CONTROLLER_BUTTON_B)) buttons |= kPspCircle;
++        if (held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) buttons |= kPspLTrigger;
++        if (held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) buttons |= kPspRTrigger;
++        if (held(SDL_CONTROLLER_BUTTON_START)) buttons |= kPspStart;
++        if (held(SDL_CONTROLLER_BUTTON_BACK)) buttons |= kPspSelect;
++        if (held(SDL_CONTROLLER_BUTTON_DPAD_UP)) buttons |= kPspUp;
++        if (held(SDL_CONTROLLER_BUTTON_DPAD_DOWN)) buttons |= kPspDown;
++        if (held(SDL_CONTROLLER_BUTTON_DPAD_LEFT)) buttons |= kPspLeft;
++        if (held(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) buttons |= kPspRight;
++        const bool lt = axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 8000;
++        const bool rt = axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000;
++        if (!driving) {
++            if (lt) buttons |= kPspLTrigger;
++            if (rt) buttons |= kPspRTrigger;
++        }
++        if (rt) accelerate = true;
++        if (lt) brake = true;
++        // SDL axes grow downwards like the PSP's, unlike XInput: no inversion here.
++        const std::uint8_t pad_x = stick_to_psp(axis(SDL_CONTROLLER_AXIS_LEFTX), false);
++        const std::uint8_t pad_y = stick_to_psp(axis(SDL_CONTROLLER_AXIS_LEFTY), false);
++        if (pad_x != 128u || pad_y != 128u) { analog_x = pad_x; analog_y = pad_y; }
++        // Camera axis: positive = up, so the SDL right Y is negated.
++        const int cx = stick_to_psp(axis(SDL_CONTROLLER_AXIS_RIGHTX), false) - 128;
++        int cy = stick_to_psp(axis(SDL_CONTROLLER_AXIS_RIGHTY), true) - 128;
++        if (controls.invert_camera_y) cy = -cy;
++        if (cx != 0 || cy != 0) {
++            camera_x = std::clamp(cx, -127, 127);
++            camera_y = std::clamp(cy, -127, 127);
++        }
++    }
++
++    vcs_camera_set_axes(camera_x, camera_y);
++    vcs_set_host_drive_inputs(accelerate, brake);
++    out.buttons = buttons;
++    out.analog_x = analog_x;
++    out.analog_y = analog_y;
++    return keep;
++}
++
++} // namespace vcs
+diff --git a/profiles/vcs/host/vcs_sdl_input.hpp b/profiles/vcs/host/vcs_sdl_input.hpp
+new file mode 100644
+index 0000000..4d32926
+--- /dev/null
++++ b/profiles/vcs/host/vcs_sdl_input.hpp
+@@ -0,0 +1,24 @@
++#pragma once
++
++#include <cstdint>
++
++struct SDL_Window;
++
++namespace vcs {
++
++// SDL port of the Win32 host input (display_window.cpp): the same keyboard,
++// mouse and pad layout (San Andreas style), the right stick / mouse camera
++// through vcs_camera_set_axes and the throttle/brake accessors through
++// vcs_set_host_drive_inputs. Used by VCSNativeHLE, where PPSSPP's sceCtrl gets
++// the PSP buttons and left stick.
++struct SdlPadState {
++    std::uint32_t buttons = 0;
++    std::uint8_t analog_x = 128;
++    std::uint8_t analog_y = 128;
++};
++
++void sdl_input_init(SDL_Window *window);
++// Pumps SDL events; false once the window was closed.
++bool sdl_input_poll(SdlPadState &state);
++
++} // namespace vcs
+diff --git a/src/guest_memory.cpp b/src/guest_memory.cpp
+index 092265b..f1c0a0a 100644
+--- a/src/guest_memory.cpp
++++ b/src/guest_memory.cpp
+@@ -69,11 +69,29 @@ void log_write_watch(std::uint32_t address, std::size_t length, const char *oper
+ }
+ }
+ 
++namespace {
++GuestStorageProvider g_storage_provider = nullptr;
++}
++
++void set_guest_storage_provider(GuestStorageProvider provider) noexcept { g_storage_provider = provider; }
++
+ GuestMemory::GuestMemory(std::uint32_t size_bytes)
+-    : vram_(kVramSize, 0u), bytes_(size_bytes, 0u), write_watch_enabled_(std::getenv("PSPRECOMP_WATCH_WRITE") != nullptr) {
++    : write_watch_enabled_(std::getenv("PSPRECOMP_WATCH_WRITE") != nullptr) {
+     if (size_bytes != 32u * 1024u * 1024u && size_bytes != 64u * 1024u * 1024u) {
+         throw Error("PSP RAM size must be 32 MiB or 64 MiB");
+     }
++    std::uint8_t *external_ram = nullptr;
++    std::uint8_t *external_vram = nullptr;
++    if (g_storage_provider != nullptr && g_storage_provider(size_bytes, &external_ram, &external_vram) &&
++        external_ram != nullptr && external_vram != nullptr) {
++        // Keep the contents: a provider may hand over memory a loader has
++        // already filled (PPSSPP's Core boots the game before the runtime).
++        bytes_.attach(external_ram, size_bytes);
++        vram_.attach(external_vram, kVramSize);
++    } else {
++        bytes_.own(size_bytes);
++        vram_.own(kVramSize);
++    }
+     // Bind the inline AOT fast paths to main RAM.  bytes_ is never resized
+     // afterwards, and the instance is non-copyable, so this stays valid.
+     ram_data_ = bytes_.data();
+@@ -114,10 +132,10 @@ GuestMemory::ResolvedAddress GuestMemory::resolve(std::uint32_t address, std::si
+     return {Region::Ram, static_cast<std::size_t>(c - kPhysicalBase)};
+ }
+ 
+-const std::vector<std::uint8_t> &GuestMemory::region_bytes(Region region) const noexcept {
++const GuestBytes &GuestMemory::region_bytes(Region region) const noexcept {
+     return region == Region::Vram ? vram_ : bytes_;
+ }
+-std::vector<std::uint8_t> &GuestMemory::region_bytes(Region region) noexcept {
++GuestBytes &GuestMemory::region_bytes(Region region) noexcept {
+     return region == Region::Vram ? vram_ : bytes_;
+ }
+ 
+@@ -150,7 +168,7 @@ std::uint16_t GuestMemory::aot_load16_slow(std::uint32_t address) const {
+ 
+ std::uint32_t GuestMemory::aot_load32_slow(std::uint32_t address) const {
+     const std::uint32_t c = canonical(address);
+-    const std::vector<std::uint8_t> *data = nullptr;
++    const GuestBytes *data = nullptr;
+     std::size_t offset = 0u;
+     if (is_vram_window(c)) {
+         data = &vram_;
+@@ -192,7 +210,7 @@ void GuestMemory::aot_store8_slow(std::uint32_t address, std::uint8_t value) {
+ void GuestMemory::aot_store16_slow(std::uint32_t address, std::uint16_t value) {
+     if (write_watch_enabled_) { store16(address, value); return; }
+     const std::uint32_t c = canonical(address);
+-    std::vector<std::uint8_t> *data = nullptr;
++    GuestBytes *data = nullptr;
+     std::size_t offset = 0u;
+     if (is_vram_window(c)) { data = &vram_; offset = vram_offset(c); }
+     else if (c >= kPhysicalBase) { data = &bytes_; offset = static_cast<std::size_t>(c - kPhysicalBase); }
+@@ -206,7 +224,7 @@ void GuestMemory::aot_store16_slow(std::uint32_t address, std::uint16_t value) {
+ void GuestMemory::aot_store32_slow(std::uint32_t address, std::uint32_t value) {
+     if (write_watch_enabled_) { store32(address, value); return; }
+     const std::uint32_t c = canonical(address);
+-    std::vector<std::uint8_t> *data = nullptr;
++    GuestBytes *data = nullptr;
+     std::size_t offset = 0u;
+     if (is_vram_window(c)) { data = &vram_; offset = vram_offset(c); }
+     else if (c >= kPhysicalBase) { data = &bytes_; offset = static_cast<std::size_t>(c - kPhysicalBase); }
+@@ -426,7 +444,7 @@ std::string GuestMemory::read_c_string(std::uint32_t address, std::size_t max_le
+     }
+     throw Error("Unterminated guest string at " + hex32(address));
+ }
+-const std::vector<std::uint8_t> &GuestMemory::bytes() const noexcept { return bytes_; }
+-const std::vector<std::uint8_t> &GuestMemory::vram_bytes() const noexcept { return vram_; }
++const GuestBytes &GuestMemory::bytes() const noexcept { return bytes_; }
++const GuestBytes &GuestMemory::vram_bytes() const noexcept { return vram_; }
+ 
+ } // namespace psprecomp
+diff --git a/src/runtime.cpp b/src/runtime.cpp
+index c4c9d99..7e15e84 100644
+--- a/src/runtime.cpp
++++ b/src/runtime.cpp
+@@ -1,4 +1,5 @@
+ #include "psprecomp/runtime.hpp"
++#include "psprecomp/runtime_hooks.hpp"
+ #include "psprecomp/common.hpp"
+ 
+ #include <algorithm>
+@@ -22,6 +23,8 @@ std::uint64_t g_runtime_thread_switch_generation_fast = 0u;
+ namespace {
+ using RuntimePostImportHook = void (*)(Runtime &, AllegrexContext &);
+ RuntimePostImportHook g_post_import_hook = nullptr;
++RuntimeUnknownPcHook g_unknown_pc_hook = nullptr;
++RuntimeMissingImportHook g_missing_import_hook = nullptr;
+ std::int32_t g_runtime_thread_uid = -1;
+ std::array<char, 64> g_runtime_thread_name{};
+ std::uint32_t g_runtime_dispatch_pc = 0u;
+@@ -110,6 +113,9 @@ void set_runtime_post_chained_call_hook(RuntimePostChainedCallHook hook) noexcep
+ }
+ 
+ void set_runtime_post_import_hook(RuntimePostImportHook hook) noexcept { g_post_import_hook = hook; }
++void set_runtime_unknown_pc_hook(RuntimeUnknownPcHook hook) noexcept { g_unknown_pc_hook = hook; }
++void set_runtime_missing_import_hook(RuntimeMissingImportHook hook) noexcept { g_missing_import_hook = hook; }
++void runtime_invalidate_execution_context() noexcept { ++g_runtime_thread_switch_generation_fast; }
+ void set_runtime_thread_identity(std::int32_t uid, const std::string &name) noexcept {
+     if (uid != g_runtime_thread_uid) ++g_runtime_thread_switch_generation_fast;
+     g_runtime_thread_uid = uid;
+@@ -579,6 +585,7 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
+             chain_context_invalidated_ = false;
+             const std::int32_t dispatch_thread_uid = g_runtime_thread_uid;
+             RecompiledFunction function = lookup_function(before);
++            if (function == nullptr && g_unknown_pc_hook != nullptr && g_unknown_pc_hook(*this, cpu_)) return;
+             if (function == nullptr) {
+                 stop("No recompiled function registered at " + hex32(before));
+                 return;
+@@ -656,6 +663,7 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
+             // back to exact per-PC dispatch automatically.
+             RecompiledFunction function = lookup_generated_unit(before);
+             if (function == nullptr) function = lookup_function(before);
++            if (function == nullptr && g_unknown_pc_hook != nullptr && g_unknown_pc_hook(*this, cpu_)) continue;
+             if (function == nullptr) {
+                 stop("No recompiled function registered at " + hex32(before));
+                 break;
+@@ -715,6 +723,7 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
+         chain_context_invalidated_ = false;
+         RecompiledFunction function = lookup_function(before);
+         const FunctionEntry *function_entry = lookup_entry(before);
++        if (function == nullptr && g_unknown_pc_hook != nullptr && g_unknown_pc_hook(*this, cpu_)) continue;
+         if (function == nullptr) {
+             stop("No recompiled function registered at " + hex32(before));
+             break;
+@@ -1155,6 +1164,11 @@ void Runtime::invoke_import_cached(std::uint32_t slot, std::string_view library,
+         const auto library_it = hle_.find(library);
+         const auto function_it = library_it != hle_.end()
+             ? library_it->second.find(nid) : HleLibrary::const_iterator{};
++        if ((library_it == hle_.end() || function_it == library_it->second.end()) &&
++            g_missing_import_hook != nullptr && g_missing_import_hook(*this, library, nid)) {
++            invoke_import_cached(slot, library, nid, ctx);
++            return;
++        }
+         if (library_it == hle_.end() || function_it == library_it->second.end()) {
+             const std::string library_name(library);
+             const auto name = nids_.resolve(library_name, nid).value_or(hex32(nid));
+@@ -1179,6 +1193,11 @@ void Runtime::invoke_import(std::string_view library, std::uint32_t nid, Allegre
+     const auto library_it = hle_.find(library);
+     const auto function_it = library_it != hle_.end()
+         ? library_it->second.find(nid) : HleLibrary::const_iterator{};
++    if ((library_it == hle_.end() || function_it == library_it->second.end()) &&
++        g_missing_import_hook != nullptr && g_missing_import_hook(*this, library, nid)) {
++        invoke_import(library, nid, ctx);
++        return;
++    }
+     if (library_it == hle_.end() || function_it == library_it->second.end()) {
+         const std::string library_name(library);
+         const auto name = nids_.resolve(library_name, nid).value_or(hex32(nid));
