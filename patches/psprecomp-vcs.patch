@@ -269,10 +269,10 @@ index 0000000..29460e9
 +FlushEveryLine=false
 diff --git a/profiles/vcs/host/main_pphle.cpp b/profiles/vcs/host/main_pphle.cpp
 new file mode 100644
-index 0000000..5f6eaba
+index 0000000..b221618
 --- /dev/null
 +++ b/profiles/vcs/host/main_pphle.cpp
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,243 @@
 +// VCSNativeHLE: GTA Vice City Stories with PPSSPP as the system layer
 +// (recomp-ppsspp-bridge, pphle). PPSSPP boots the disc and provides the
 +// loader, kernel, every HLE module, timing, audio, video and the GPU; the
@@ -292,6 +292,7 @@ index 0000000..5f6eaba
 +
 +#include <SDL.h>
 +
++#include <algorithm>
 +#include <chrono>
 +#include <cstdint>
 +#include <cstdio>
@@ -300,6 +301,7 @@ index 0000000..5f6eaba
 +#include <iostream>
 +#include <limits>
 +#include <string>
++#include <vector>
 +
 +namespace psprecomp {
 +void register_generated_functions(Runtime &runtime);
@@ -328,6 +330,75 @@ index 0000000..5f6eaba
 +    const bool repeat = list_start == last_vram_list;
 +    last_vram_list = list_start;
 +    return repeat;
++}
++
++// 4:3 (or any screen narrower than the game's 16:9 projection), as in
++// LCSNativeHLE: the widescreen fix only narrows the 3D projection, so squeeze
++// the HUD vertically by the same factor toward the screen edge (or middle) it
++// sits nearest. A 2D draw counts as HUD when it comes after the frame's 3D,
++// targets the frame, is not a clear or a framebuffer read-back, and is neither
++// full width/height nor partly off screen. Differences from LCS:
++//  - depth-tested, non-depth-writing draws are excluded only when textured
++//    (particles, coronas); VCS's flat translucent text boxes are drawn that way.
++//  - The radar is a depth mask (small depth-writing quads) with large rotated
++//    map tiles drawn through it, partly off screen and drifting in and out of
++//    the on-screen test. A depth-writing draw that fully contains one of this
++//    frame's mask quads uses that quad's anchor, so mask and map stay together.
++float g_hud_shrink = 1.0f;
++// The radar mask (depth-writing, bottom-anchored quads) squeezed by g_hud_shrink
++// no longer lines up with the ring drawn over it (alpha-tested hard edge vs
++// blended soft edge) and the map shows as a thin line at the top of the circle:
++// the mask's quads share a slightly different scale that moves its top by
++// VCS_RADAR_TRIM pixels (positive = down). -1 (up 1 px) was picked by eye on
++// a 640x480 PC window (2026-12-02); +1/+2 made the line thicker.
++// The mask's top comes from the last frame.
++float g_radar_trim = -1.0f;
++float g_mask_top = -1.0f, g_mask_top_next = -1.0f;
++struct MaskQuad { float min_x, min_y, max_x, max_y, anchor; };
++std::vector<MaskQuad> g_mask_quads;  // this frame's depth-writing HUD quads
++int g_mask_frame_3d = -1;            // draws_3d_this_frame they belong to
++pphle::DrawRemap vcs_hud_squeeze(const pphle::ThroughDraw &d) {
++    pphle::DrawRemap remap;
++    const float w = d.frame_width, h = d.frame_height;
++    if (d.draws_3d_this_frame == 0 || !d.to_frame || (d.prim != 3 && d.prim != 6) || d.clear ||
++        (d.depth_test && !d.depth_write && d.textured) || d.texture_is_framebuffer)
++        return remap;
++    if (d.draws_3d_this_frame != g_mask_frame_3d) {  // a new frame
++        g_mask_quads.clear();
++        g_mask_frame_3d = d.draws_3d_this_frame;
++        g_mask_top = g_mask_top_next;
++        g_mask_top_next = -1.0f;
++    }
++    const bool depth_writing = d.depth_test && d.depth_write;
++    if (depth_writing) {
++        for (auto it = g_mask_quads.rbegin(); it != g_mask_quads.rend(); ++it) {
++            if (d.min_x <= it->min_x && d.min_y <= it->min_y && d.max_x >= it->max_x && d.max_y >= it->max_y &&
++                (d.max_x - d.min_x > it->max_x - it->min_x || d.max_y - d.min_y > it->max_y - it->min_y)) {
++                remap.apply = true;
++                remap.anchor_y = it->anchor;
++                remap.scale_y = g_hud_shrink;
++                remap.snap_y = true;
++                return remap;
++            }
++        }
++    }
++    if (d.min_x >= -16.0f && d.max_x <= w + 16.0f && d.min_y >= -16.0f && d.max_y <= h + 16.0f &&
++        d.max_x - d.min_x < 0.9f * w && d.max_y - d.min_y < 0.9f * h) {
++        const float centre = 0.5f * (d.min_y + d.max_y);
++        remap.apply = true;
++        remap.anchor_y = centre < h / 3.0f ? 0.0f : centre > h * 2.0f / 3.0f ? h : 0.5f * h;
++        remap.scale_y = g_hud_shrink;
++        remap.snap_y = true;
++        if (depth_writing) {
++            g_mask_quads.push_back({d.min_x, d.min_y, d.max_x, d.max_y, remap.anchor_y});
++            if (remap.anchor_y == h) {
++                g_mask_top_next = g_mask_top_next < 0.0f ? d.min_y : std::min(g_mask_top_next, d.min_y);
++                if (g_radar_trim != 0.0f && g_mask_top >= 0.0f && g_mask_top < h - 8.0f && d.min_y >= g_mask_top)
++                    remap.scale_y = g_hud_shrink - g_radar_trim / (h - g_mask_top);
++            }
++        }
++    }
++    return remap;
 +}
 +
 +void vcs_frame(std::uint32_t, std::uint32_t, std::uint32_t) {
@@ -411,6 +482,12 @@ index 0000000..5f6eaba
 +            return 1;
 +        }
 +        pphle::set_display_aspect(stretch != 1.0f ? aspect : 0.0f);
++        if (stretch < 0.999f) {
++            g_hud_shrink = stretch;
++            if (const char *trim = std::getenv("VCS_RADAR_TRIM")) g_radar_trim = float(std::atof(trim));
++            pphle::set_through_draw_hook(&vcs_hud_squeeze);
++            std::cout << "[vcs] HUD squeeze " << stretch << "\n";
++        }
 +        std::cout << "[vcs] surface " << surface.width << "x" << surface.height << ", widescreen stretch " << stretch
 +                  << "\n";
 +        vcs::sdl_input_init(window);

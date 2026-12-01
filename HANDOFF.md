@@ -38,4 +38,16 @@
 
 ## 6. R36S
 
-（見下方更新）
+- 建置：`out/r36s-hle`（一般）、`out/r36s-pgogen`（PGO 插樁）、`out/r36s-pgouse`（**PGO + LTO，正式版**）。工具鏈 `bridge/cmake/aarch64-r36s.cmake`；傳 `-DCMAKE_CXX_FLAGS` 時**一定要自己帶** `-mcpu=cortex-a35 -ffp-contract=off --gcc-toolchain=$HOME/r36s-lcs/sysroot/usr`（會蓋掉工具鏈的 INIT 旗標）。
+- PGO：主機沒有 aarch64 的 profile runtime → 從 llvm 23.1.5 原始碼（sparse clone 在 `pgo/llvm-src`）自己編 `libclang_rt.profile`，放在假的 resource dir `pgo/resource`，**只在連結時** `-resource-dir=pgo/resource`。插樁版在機器上用 `GTA VCS (PGO record).sh`（`LLVM_PROFILE_FILE=vcs-pphle/pgo/vcs-%p.profraw`），Select+Start 正常退出才會寫檔。合併：`llvm-profdata merge -o pgo/vcs.profdata pgo/raw/*.profraw`（2026-12-02 用戶玩約 4 分鐘）。
+- 機器上：`/roms/ports/vcs-pphle/`（`game/ULUS10160.chd`、`memstick/`、`VCSNativeHLE`、`VCSNativeHLE.pgogen`）+ `GTA VCS (PPSSPP HLE).sh`、`GTA VCS (PGO record).sh`。
+- 第一次實機（一般版，無 PGO）：遊戲中 14–25 fps，主執行緒 CPU（生成碼）是瓶頸。
+- **動 R36S 前一定要先問用戶**（用戶會在上面跑別的任務）。
+
+## 7. 4:3 HUD（用戶在 PC 640x480 確認，2026-12-02）
+
+VCS 跟 LCS 一樣畫在 512x320。`main_pphle.cpp` 的 `vcs_hud_squeeze` = LCS 規則，另外：
+- 「深度測試不寫深度」只在**有貼圖**時排除（粒子/光暈）；提示框的半透明黑框就是這種但沒貼圖。
+- 雷達 = 寫深度的小方塊（遮罩）＋旋轉的大地圖貼片（超出畫面、時進時出畫面範圍）。寫深度的 draw 若**完整包住**本幀某個寫深度的小方塊，就沿用它的錨點（之前用「本幀第一個寫深度的方塊」會被提示文字——也寫深度——帶到頂部；用自己的中心則會上下閃）。
+- 雷達遮罩（底部錨點、寫深度）另外用 `VCS_RADAR_TRIM` 調比例，預設 **-1**（圓頂往上 1 px，用戶目測選定；正值會讓頂端細線變粗）。
+- 除錯：`PPHLE_HUD_TRACE=30`（每 30 幀記一幀）；PC 4:3 測試 ini `pcgame-hle/VCSNative-hle-43.ini`。

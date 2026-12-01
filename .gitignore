@@ -4,3 +4,11 @@ sfo/
 *.log
 memstick/
 out/
+pgo/llvm-src/
+pgo/raw/
+pgo/rt-obj/
+pgo/resource/
+pgo/t
+pgo/t.c
+pgo/*.a
+port-r36s-pgogen/VCSNativeHLE.pgogen
